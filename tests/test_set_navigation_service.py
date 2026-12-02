@@ -10,17 +10,11 @@ Required field validation (latitude, longitude, name) is enforced by
 services.yaml (required: true), not by the Python handler.
 """
 
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import Mock
 
 import pytest
+from homeassistant.exceptions import HomeAssistantError
 from hyundai_kia_connect_api.ApiImpl import POICoord, POIInfo
-
-# --- Minimal stubs (no HA dependency) ---
-
-
-class HomeAssistantError(Exception):
-    """Stub for HA's HomeAssistantError."""
-
 
 # --- Tests: POIInfo construction from service call data ---
 
@@ -90,50 +84,10 @@ class TestPOIInfoFromServiceData:
 # --- Tests: Coordinator async_set_navigation ---
 
 
-class StubCoordinator:
-    """Minimal coordinator stub with async_set_navigation logic."""
-
-    def __init__(self):
-        self.token_refresh_calls = 0
-        self.refresh_calls = 0
-        self._vehicle_manager = MagicMock()
-        self._vehicle_manager.set_navigation = MagicMock(return_value="action-123")
-        self._hass = MagicMock()
-        self._hass.async_add_executor_job = AsyncMock(side_effect=self._executor_job)
-        self._hass.async_create_task = MagicMock()
-
-    async def _executor_job(self, fn, *args):
-        """Simulate executor job by calling fn directly."""
-        return fn(*args)
-
-    async def async_check_and_refresh_token(self):
-        self.token_refresh_calls += 1
-
-    async def async_await_action_and_refresh(self, vehicle_id, action_id):
-        self.refresh_calls += 1
-
-    @property
-    def vehicle_manager(self):
-        return self._vehicle_manager
-
-    async def async_set_navigation(self, vehicle_id: str, poi_list: list):
-        """Mirrors the actual coordinator method."""
-        await self.async_check_and_refresh_token()
-        try:
-            action_id = await self._hass.async_add_executor_job(
-                self.vehicle_manager.set_navigation, vehicle_id, poi_list
-            )
-        except Exception as err:
-            raise HomeAssistantError(f"Failed to set navigation: {err}") from err
-        self._hass.async_create_task(
-            self.async_await_action_and_refresh(vehicle_id, action_id)
-        )
-
-
 @pytest.mark.asyncio
-async def test_set_navigation_calls_vehicle_manager():
+async def test_set_navigation_calls_vehicle_manager(coordinator):
     """async_set_navigation should delegate to vehicle_manager.set_navigation."""
-    coord = StubCoordinator()
+    coord = coordinator
     poi = POIInfo(coord=POICoord(lat=52.52, lon=13.405), name="Berlin")
 
     await coord.async_set_navigation("veh1", [poi])
@@ -142,45 +96,43 @@ async def test_set_navigation_calls_vehicle_manager():
 
 
 @pytest.mark.asyncio
-async def test_set_navigation_refreshes_token():
+async def test_set_navigation_refreshes_token(coordinator):
     """async_set_navigation should refresh token before calling API."""
-    coord = StubCoordinator()
+    coord = coordinator
     poi = POIInfo(coord=POICoord(lat=52.52, lon=13.405), name="Berlin")
 
     await coord.async_set_navigation("veh1", [poi])
 
-    assert coord.token_refresh_calls == 1
+    coord.async_check_and_refresh_token.assert_awaited_once_with()
 
 
 @pytest.mark.asyncio
-async def test_set_navigation_schedules_refresh():
-    """async_set_navigation should schedule action status check after call."""
-    coord = StubCoordinator()
+async def test_set_navigation_refreshes_state(coordinator):
+    """async_set_navigation should refresh vehicle state after confirmation."""
+    coord = coordinator
     poi = POIInfo(coord=POICoord(lat=52.52, lon=13.405), name="Berlin")
 
     await coord.async_set_navigation("veh1", [poi])
 
-    coord._hass.async_create_task.assert_called_once()
+    coord.async_refresh.assert_awaited_once_with()
 
 
 @pytest.mark.asyncio
-async def test_set_navigation_api_error_raises_ha_error():
+async def test_set_navigation_api_error_raises_ha_error(coordinator):
     """API errors should be converted to HomeAssistantError."""
-    coord = StubCoordinator()
+    coord = coordinator
     poi = POIInfo(coord=POICoord(lat=52.52, lon=13.405), name="Berlin")
 
-    coord._hass.async_add_executor_job = AsyncMock(
-        side_effect=NotImplementedError("Not supported in this region")
-    )
+    coord.vehicle_manager.set_navigation = Mock(side_effect=NotImplementedError)
 
     with pytest.raises(HomeAssistantError, match="Failed to set navigation"):
         await coord.async_set_navigation("veh1", [poi])
 
 
 @pytest.mark.asyncio
-async def test_set_navigation_multiple_pois():
+async def test_set_navigation_multiple_pois(coordinator):
     """Multiple POIs should be passed through as a list."""
-    coord = StubCoordinator()
+    coord = coordinator
     pois = [
         POIInfo(coord=POICoord(lat=52.52, lon=13.405), name="Berlin"),
         POIInfo(coord=POICoord(lat=48.85, lon=2.35), name="Paris"),

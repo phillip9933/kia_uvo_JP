@@ -723,6 +723,8 @@ class DailyDrivingStatsEntity(SensorEntity, HyundaiKiaConnectEntity):
     def extra_state_attributes(self) -> dict[str, Any]:
         m: dict[str, Any] = {}
         for day in self.vehicle.daily_stats:
+            if day.date is None:
+                continue
             key = day.date.strftime("%Y-%m-%d")
             value = {
                 "total_consumed": day.total_consumed,
@@ -765,7 +767,7 @@ class TodaysDailyDrivingStatsEntity(SensorEntity, HyundaiKiaConnectEntity):
     def extra_state_attributes(self) -> dict[str, Any]:
         today = date.today()
         todayskey = today.strftime("%Y-%m-%d")
-        m = {
+        m: dict[str, Any] = {
             "today_date": todayskey,
             "total_consumed": 0,
             "engine_consumption": 0,
@@ -776,6 +778,8 @@ class TodaysDailyDrivingStatsEntity(SensorEntity, HyundaiKiaConnectEntity):
             "distance": 0,
         }
         for day in self.vehicle.daily_stats:
+            if day.date is None:
+                continue
             key = day.date.strftime("%Y-%m-%d")
             if key == todayskey:
                 todayvalue = {
@@ -826,7 +830,7 @@ class SVMStatusSensor(SensorEntity, HyundaiKiaConnectEntity):
     def native_value(self) -> datetime | None:
         """Return the capture timestamp of the latest SVM image."""
         details = self.coordinator.get_cached_svm_details(self.vehicle.id)
-        return cast(datetime | None, details.captured_at) if details else None
+        return details.captured_at if details else None
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:

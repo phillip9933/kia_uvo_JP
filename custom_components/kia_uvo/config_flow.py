@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from importlib import import_module
 from typing import Any
 
-import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.config_entries import ConfigEntry, ConfigFlowResult
 from homeassistant.const import (
@@ -18,6 +18,7 @@ from homeassistant.const import (
 )
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.selector import selector
 from hyundai_kia_connect_api import Token, VehicleManager
 from hyundai_kia_connect_api.ApiImpl import OTPRequest
@@ -46,7 +47,13 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
-STEP_REGION_DATA_SCHEMA = vol.Schema(
+# Both schema libraries can be installed; HA's platform schema identifies the
+# one it uses for config flows (voluptuous before 2026.11, probatio afterward).
+Schema = type(cv.PLATFORM_SCHEMA)
+vol = import_module(Schema.__module__.partition(".")[0])
+
+
+STEP_REGION_DATA_SCHEMA = Schema(
     {
         vol.Required(CONF_REGION): selector(
             {
@@ -71,7 +78,7 @@ STEP_REGION_DATA_SCHEMA = vol.Schema(
     }
 )
 
-STEP_RECONFIGURE_DATA_SCHEMA = vol.Schema(
+STEP_RECONFIGURE_DATA_SCHEMA = Schema(
     {
         vol.Required("reconfigure_choice"): selector(
             {
@@ -87,13 +94,13 @@ STEP_RECONFIGURE_DATA_SCHEMA = vol.Schema(
     }
 )
 
-STEP_PIN_ONLY_SCHEMA = vol.Schema(
+STEP_PIN_ONLY_SCHEMA = Schema(
     {
         vol.Required(CONF_PIN): selector({"text": {"type": "password"}}),
     }
 )
 
-STEP_CREDENTIALS_DATA_SCHEMA = vol.Schema(
+STEP_CREDENTIALS_DATA_SCHEMA = Schema(
     {
         vol.Required(CONF_USERNAME): str,
         vol.Required(CONF_PASSWORD): str,
@@ -101,7 +108,7 @@ STEP_CREDENTIALS_DATA_SCHEMA = vol.Schema(
     }
 )
 
-OPTIONS_SCHEMA = vol.Schema(
+OPTIONS_SCHEMA = Schema(
     {
         vol.Required(CONF_SCAN_INTERVAL, default=DEFAULT_SCAN_INTERVAL): vol.All(
             vol.Coerce(int), vol.Range(min=15, max=999)
@@ -132,17 +139,18 @@ OPTIONS_SCHEMA = vol.Schema(
 
 async def validate_input(
     hass: HomeAssistant,
-    user_input: dict[str, Any],
     vehicle_manager: VehicleManager,
 ) -> Token | OTPRequest:
     """Validate the user input allows us to connect."""
     try:
         result = await hass.async_add_executor_job(vehicle_manager.login)
 
-        if result is None:
+        if isinstance(result, OTPRequest):
+            return result
+        token = vehicle_manager.token
+        if not result or token is None:
             raise InvalidAuth
-
-        return result
+        return token
     except AuthenticationError as err:
         raise InvalidAuth from err
 
@@ -213,6 +221,12 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_credentials_password(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
+        """Prompt for account credentials."""
+        return await self._async_step_credentials("credentials_password", user_input)
+
+    async def _async_step_credentials(
+        self, step_id: str, user_input: dict[str, Any] | None
+    ) -> ConfigFlowResult:
         """Handle the credentials step."""
         errors = {}
 
@@ -229,9 +243,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 pin=full_config[CONF_PIN],
             )
             try:
-                result = await validate_input(
-                    self.hass, full_config, self._vehicle_manager
-                )
+                result = await validate_input(self.hass, self._vehicle_manager)
             except InvalidAuth:
                 errors["base"] = "invalid_auth"
             except Exception:  # pylint: disable=broad-except
@@ -243,13 +255,10 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     self._otp_request = result
 
                     return await self.async_step_select_otp_method()
+                full_config[CONF_TOKEN] = result.to_dict()
                 if self._is_reconfigure:
                     return self.async_update_reload_and_abort(
-                        self._get_reconfigure_entry(),
-                        data_updates={
-                            **full_config,
-                            CONF_TOKEN: self._vehicle_manager.token.to_dict(),
-                        },
+                        self._get_reconfigure_entry(), data_updates=full_config
                     )
                 elif self.reauth_entry is None:
                     title = f"{BRANDS[self._region_data[CONF_BRAND]]} {REGIONS[self._region_data[CONF_REGION]]} {user_input[CONF_USERNAME]}"
@@ -268,7 +277,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     return self.async_abort(reason="reauth_successful")
 
         return self.async_show_form(
-            step_id="credentials_password",
+            step_id=step_id,
             data_schema=STEP_CREDENTIALS_DATA_SCHEMA,
             errors=errors,
         )
@@ -288,7 +297,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 otp_methods.append("SMS")
             return self.async_show_form(
                 step_id="select_otp_method",
-                data_schema=vol.Schema({vol.Required("method"): vol.In(otp_methods)}),
+                data_schema=Schema({vol.Required("method"): vol.In(otp_methods)}),
             )
         if user_input["method"] == "EMAIL":
             method = OTP_NOTIFY_TYPE.EMAIL
@@ -308,7 +317,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         if user_input is None:
             return self.async_show_form(
-                step_id="enter_otp", data_schema=vol.Schema({vol.Required("otp"): str})
+                step_id="enter_otp", data_schema=Schema({vol.Required("otp"): str})
             )
 
         vehicle_manager = self._vehicle_manager
@@ -318,16 +327,19 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 vehicle_manager.verify_otp_and_complete_login,
                 user_input["otp"],
             )
-        except AuthenticationError:
+            token = vehicle_manager.token
+            if token is None:
+                raise InvalidAuth
+        except (AuthenticationError, InvalidAuth):
             errors["base"] = "invalid_otp"
             return self.async_show_form(
                 step_id="enter_otp",
-                data_schema=vol.Schema({vol.Required("otp"): str}),
+                data_schema=Schema({vol.Required("otp"): str}),
                 errors=errors,
             )
         pending_login_data = self._pending_login_data
         assert pending_login_data is not None
-        pending_login_data[CONF_TOKEN] = vehicle_manager.token.to_dict()
+        pending_login_data[CONF_TOKEN] = token.to_dict()
         if self._is_reconfigure:
             return self.async_update_reload_and_abort(
                 self._get_reconfigure_entry(),
@@ -351,55 +363,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_credentials_token(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Handle the credentials step."""
-        errors = {}
-
-        if user_input is not None:
-            assert self._region_data is not None
-            # Combine region data with credentials
-            full_config = {**self._region_data, **user_input}
-            self._vehicle_manager = VehicleManager(
-                region=full_config[CONF_REGION],
-                brand=full_config[CONF_BRAND],
-                language=self.hass.config.language,
-                username=full_config[CONF_USERNAME],
-                password=full_config[CONF_PASSWORD],
-                pin=full_config[CONF_PIN],
-            )
-            try:
-                await validate_input(self.hass, full_config, self._vehicle_manager)
-            except InvalidAuth:
-                errors["base"] = "invalid_auth"
-            except Exception:  # pylint: disable=broad-except
-                _LOGGER.exception("Unexpected exception")
-                errors["base"] = "unknown"
-            else:
-                if self._is_reconfigure:
-                    return self.async_update_reload_and_abort(
-                        self._get_reconfigure_entry(),
-                        data_updates=full_config,
-                    )
-                elif self.reauth_entry is None:
-                    title = f"{BRANDS[self._region_data[CONF_BRAND]]} {REGIONS[self._region_data[CONF_REGION]]} {user_input[CONF_USERNAME]}"
-                    await self.async_set_unique_id(
-                        hashlib.sha256(title.encode("utf-8")).hexdigest()
-                    )
-                    self._abort_if_unique_id_configured()
-                    return self.async_create_entry(title=title, data=full_config)
-                else:
-                    self.hass.config_entries.async_update_entry(
-                        self.reauth_entry, data=full_config
-                    )
-                    await self.hass.config_entries.async_reload(
-                        self.reauth_entry.entry_id
-                    )
-                    return self.async_abort(reason="reauth_successful")
-
-        return self.async_show_form(
-            step_id="credentials_token",
-            data_schema=STEP_CREDENTIALS_DATA_SCHEMA,
-            errors=errors,
-        )
+        """Prompt for credentials through the legacy token form."""
+        return await self._async_step_credentials("credentials_token", user_input)
 
     async def async_step_reconfigure(
         self, user_input: dict[str, Any] | None = None
@@ -455,7 +420,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if user_input is None:
             return self.async_show_form(
                 step_id="reauth_confirm",
-                data_schema=vol.Schema({}),
+                data_schema=Schema({}),
             )
         self._reauth_config = True
         return await self.async_step_user()

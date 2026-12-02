@@ -66,7 +66,7 @@ async def async_setup_entry(
     entities = []
     for vehicle_id in coordinator.vehicle_manager.vehicles:
         vehicle: Vehicle = coordinator.vehicle_manager.vehicles[vehicle_id]
-        if vehicle.supports_svm:
+        if vehicle.supports.svm:
             # Best-effort: populate the cache so the image entities are
             # available immediately after restart instead of waiting for a
             # manual capture. get_svm_details is a cheap cached GET — it does

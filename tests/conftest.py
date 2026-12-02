@@ -1,14 +1,17 @@
 """Shared pytest configuration for kia_uvo tests."""
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from hyundai_kia_connect_api import Vehicle
+from hyundai_kia_connect_api.const import ORDER_STATUS
 
 pytest.register_assert_rewrite("custom_components.kia_uvo")
 
+from custom_components.kia_uvo import coordinator as coordinator_module
 from custom_components.kia_uvo import sensor as sensor_platform
 from custom_components.kia_uvo.const import DOMAIN
 
@@ -54,3 +57,24 @@ def setup_sensors() -> Callable[..., Awaitable[dict[str, Any]]]:
         }
 
     return _setup
+
+
+@pytest.fixture
+def coordinator(monkeypatch):
+    """Exercise the real command methods with a synthetic vehicle manager."""
+    monkeypatch.setattr(coordinator_module, "_ACTION_SETTLE_SECONDS", 0)
+
+    async def executor(target, *args):
+        return target(*args)
+
+    instance = object.__new__(coordinator_module.HyundaiKiaConnectDataUpdateCoordinator)
+    instance.hass = MagicMock()
+    instance.hass.async_add_executor_job = AsyncMock(side_effect=executor)
+    instance._action_lock = asyncio.Lock()
+    instance.vehicle_manager = MagicMock()
+    instance.vehicle_manager.lock.return_value = "synthetic-action"
+    instance.vehicle_manager.set_navigation.return_value = "synthetic-action"
+    instance.vehicle_manager.check_action_status.return_value = ORDER_STATUS.SUCCESS
+    instance.async_check_and_refresh_token = AsyncMock()
+    instance.async_refresh = AsyncMock()
+    return instance

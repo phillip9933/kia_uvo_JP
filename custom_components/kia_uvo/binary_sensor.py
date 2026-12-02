@@ -17,6 +17,7 @@ from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from hyundai_kia_connect_api import Vehicle
+from hyundai_kia_connect_api.const import SEAT_STATUS
 
 from .const import DOMAIN
 from .coordinator import HyundaiKiaConnectDataUpdateCoordinator
@@ -29,9 +30,25 @@ _LOGGER = logging.getLogger(__name__)
 class HyundaiKiaBinarySensorEntityDescription(BinarySensorEntityDescription):
     """A class that describes custom binary sensor entities."""
 
-    is_on: Callable[[Vehicle], bool] | None = None
+    is_on: Callable[[Vehicle], bool | None]
     on_icon: str | None = None
     off_icon: str | None = None
+
+
+_HEATING_MODES = frozenset(SEAT_STATUS[mode] for mode in (1, 6, 7, 8))
+_SEAT_MODES = frozenset(SEAT_STATUS.values()) - {None}
+
+
+def _flag(value: int | None) -> bool | None:
+    return None if value is None else bool(value)
+
+
+def _unlocked(value: bool | None) -> bool | None:
+    return None if value is None else not value
+
+
+def _seat_heater_on(value: str | None) -> bool | None:
+    return value in _HEATING_MODES if value in _SEAT_MODES else None
 
 
 SENSOR_DESCRIPTIONS: Final[tuple[HyundaiKiaBinarySensorEntityDescription, ...]] = (
@@ -312,7 +329,7 @@ SENSOR_DESCRIPTIONS: Final[tuple[HyundaiKiaBinarySensorEntityDescription, ...]] 
     HyundaiKiaBinarySensorEntityDescription(
         key="transmission_condition",
         translation_key="transmission_condition",
-        is_on=lambda vehicle: vehicle.transmission_condition,
+        is_on=lambda vehicle: _flag(vehicle.transmission_condition),
         on_icon="mdi:car-shift-pattern",
         off_icon="mdi:car",
         entity_category=EntityCategory.DIAGNOSTIC,
@@ -328,7 +345,7 @@ SENSOR_DESCRIPTIONS: Final[tuple[HyundaiKiaBinarySensorEntityDescription, ...]] 
     HyundaiKiaBinarySensorEntityDescription(
         key="headlamp_status",
         translation_key="headlamp_status",
-        is_on=lambda vehicle: vehicle.headlamp_status,
+        is_on=lambda vehicle: _flag(vehicle.headlamp_status),
         on_icon="mdi:lightbulb-alert-outline",
         off_icon="mdi:lightbulb-outline",
         entity_category=EntityCategory.DIAGNOSTIC,
@@ -432,7 +449,7 @@ SENSOR_DESCRIPTIONS: Final[tuple[HyundaiKiaBinarySensorEntityDescription, ...]] 
     HyundaiKiaBinarySensorEntityDescription(
         key="is_locked",
         translation_key="is_locked",
-        is_on=lambda vehicle: not vehicle.is_locked,
+        is_on=lambda vehicle: _unlocked(vehicle.is_locked),
         device_class=BinarySensorDeviceClass.LOCK,
         entity_category=EntityCategory.DIAGNOSTIC,
     ),
@@ -440,7 +457,7 @@ SENSOR_DESCRIPTIONS: Final[tuple[HyundaiKiaBinarySensorEntityDescription, ...]] 
     HyundaiKiaBinarySensorEntityDescription(
         key="front_left_seat_heater_on",
         translation_key="front_left_seat_heater_on",
-        is_on=lambda vehicle: vehicle.front_left_seat_status,
+        is_on=lambda vehicle: _seat_heater_on(vehicle.front_left_seat_status),
         on_icon="mdi:seat-heater",
         off_icon="mdi:seat-outline",
         entity_category=EntityCategory.DIAGNOSTIC,
@@ -448,7 +465,7 @@ SENSOR_DESCRIPTIONS: Final[tuple[HyundaiKiaBinarySensorEntityDescription, ...]] 
     HyundaiKiaBinarySensorEntityDescription(
         key="front_right_seat_heater_on",
         translation_key="front_right_seat_heater_on",
-        is_on=lambda vehicle: vehicle.front_right_seat_status,
+        is_on=lambda vehicle: _seat_heater_on(vehicle.front_right_seat_status),
         on_icon="mdi:seat-heater",
         off_icon="mdi:seat-outline",
         entity_category=EntityCategory.DIAGNOSTIC,
@@ -456,7 +473,7 @@ SENSOR_DESCRIPTIONS: Final[tuple[HyundaiKiaBinarySensorEntityDescription, ...]] 
     HyundaiKiaBinarySensorEntityDescription(
         key="rear_left_seat_heater_on",
         translation_key="rear_left_seat_heater_on",
-        is_on=lambda vehicle: vehicle.rear_left_seat_status,
+        is_on=lambda vehicle: _seat_heater_on(vehicle.rear_left_seat_status),
         on_icon="mdi:seat-heater",
         off_icon="mdi:seat-outline",
         entity_category=EntityCategory.DIAGNOSTIC,
@@ -464,7 +481,7 @@ SENSOR_DESCRIPTIONS: Final[tuple[HyundaiKiaBinarySensorEntityDescription, ...]] 
     HyundaiKiaBinarySensorEntityDescription(
         key="rear_right_seat_heater_on",
         translation_key="rear_right_seat_heater_on",
-        is_on=lambda vehicle: vehicle.rear_right_seat_status,
+        is_on=lambda vehicle: _seat_heater_on(vehicle.rear_right_seat_status),
         on_icon="mdi:seat-heater",
         off_icon="mdi:seat-outline",
         entity_category=EntityCategory.DIAGNOSTIC,
@@ -473,7 +490,7 @@ SENSOR_DESCRIPTIONS: Final[tuple[HyundaiKiaBinarySensorEntityDescription, ...]] 
         key="front_left_door_is_locked",
         translation_key="front_left_door_is_locked",
         device_class=BinarySensorDeviceClass.LOCK,
-        is_on=lambda vehicle: not vehicle.front_left_door_is_locked,
+        is_on=lambda vehicle: _unlocked(vehicle.front_left_door_is_locked),
         on_icon="mdi:lock-open",
         off_icon="mdi:lock",
         entity_category=EntityCategory.DIAGNOSTIC,
@@ -482,7 +499,7 @@ SENSOR_DESCRIPTIONS: Final[tuple[HyundaiKiaBinarySensorEntityDescription, ...]] 
         key="front_right_door_is_locked",
         translation_key="front_right_door_is_locked",
         device_class=BinarySensorDeviceClass.LOCK,
-        is_on=lambda vehicle: not vehicle.front_right_door_is_locked,
+        is_on=lambda vehicle: _unlocked(vehicle.front_right_door_is_locked),
         on_icon="mdi:lock-open",
         off_icon="mdi:lock",
         entity_category=EntityCategory.DIAGNOSTIC,
@@ -491,7 +508,7 @@ SENSOR_DESCRIPTIONS: Final[tuple[HyundaiKiaBinarySensorEntityDescription, ...]] 
         key="back_left_door_is_locked",
         translation_key="back_left_door_is_locked",
         device_class=BinarySensorDeviceClass.LOCK,
-        is_on=lambda vehicle: not vehicle.back_left_door_is_locked,
+        is_on=lambda vehicle: _unlocked(vehicle.back_left_door_is_locked),
         on_icon="mdi:lock-open",
         off_icon="mdi:lock",
         entity_category=EntityCategory.DIAGNOSTIC,
@@ -500,7 +517,7 @@ SENSOR_DESCRIPTIONS: Final[tuple[HyundaiKiaBinarySensorEntityDescription, ...]] 
         key="back_right_door_is_locked",
         translation_key="back_right_door_is_locked",
         device_class=BinarySensorDeviceClass.LOCK,
-        is_on=lambda vehicle: not vehicle.back_right_door_is_locked,
+        is_on=lambda vehicle: _unlocked(vehicle.back_right_door_is_locked),
         on_icon="mdi:lock-open",
         off_icon="mdi:lock",
         entity_category=EntityCategory.DIAGNOSTIC,
@@ -569,7 +586,7 @@ async def async_setup_entry(
     for vehicle_id in coordinator.vehicle_manager.vehicles:
         vehicle: Vehicle = coordinator.vehicle_manager.vehicles[vehicle_id]
         for description in SENSOR_DESCRIPTIONS:
-            if getattr(vehicle, description.key, None) is not None:
+            if description.is_on(vehicle) is not None:
                 entities.append(
                     HyundaiKiaConnectBinarySensor(coordinator, description, vehicle)
                 )
@@ -598,17 +615,11 @@ class HyundaiKiaConnectBinarySensor(BinarySensorEntity, HyundaiKiaConnectEntity)
     @property
     def is_on(self) -> bool | None:
         """Return true if the binary sensor is on."""
-        if self.entity_description.is_on is not None:
-            return self.entity_description.is_on(self.vehicle)
-        return None
+        return self.entity_description.is_on(self.vehicle)
 
     @property
     def icon(self) -> str | None:
         """Return the icon to use in the frontend, if any."""
-        if (
-            self.entity_description.on_icon == self.entity_description.off_icon
-        ) is None:
-            return BinarySensorEntity.icon.__get__(self)
         return (
             self.entity_description.on_icon
             if self.is_on
