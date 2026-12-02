@@ -3,14 +3,9 @@
 from __future__ import annotations
 
 import logging
-from typing import cast
 
-# Canonical import path since HA 2026.6 (config_entry alias removed 2027.6);
-# the ignore covers HA's implicit re-export, rejected by mypy --strict.
-from homeassistant.components.device_tracker import (  # type: ignore[attr-defined]
-    TrackerEntity,
-)
 from homeassistant.components.device_tracker.const import SourceType
+from homeassistant.components.device_tracker.entity import TrackerEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -54,11 +49,11 @@ class HyundaiKiaConnectTracker(TrackerEntity, HyundaiKiaConnectEntity):
 
     @property
     def latitude(self) -> float | None:
-        return cast(float | None, self.vehicle.location_latitude)
+        return self.vehicle.location_latitude
 
     @property
     def longitude(self) -> float | None:
-        return cast(float | None, self.vehicle.location_longitude)
+        return self.vehicle.location_longitude
 
     @property
     def source_type(self) -> SourceType:

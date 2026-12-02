@@ -20,7 +20,11 @@ from homeassistant.const import (
     CONF_USERNAME,
 )
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
+from homeassistant.exceptions import (
+    ConfigEntryAuthFailed,
+    ConfigEntryError,
+    HomeAssistantError,
+)
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
@@ -30,11 +34,10 @@ from hyundai_kia_connect_api import (
     ScheduleChargingClimateRequestOptions,
     SVMDetails,
     Token,
-    Vehicle,
     VehicleManager,
     WindowRequestOptions,
 )
-from hyundai_kia_connect_api.const import WINDOW_STATE
+from hyundai_kia_connect_api.const import ORDER_STATUS, WINDOW_STATE
 from hyundai_kia_connect_api.exceptions import (
     AuthenticationError,
     UnsupportedControlError,
@@ -42,6 +45,7 @@ from hyundai_kia_connect_api.exceptions import (
 from hyundai_kia_connect_api.svm_image import render_views
 
 from .const import (
+    BRANDS,
     CONF_BRAND,
     CONF_ENABLE_GEOLOCATION_ENTITY,
     CONF_FORCE_REFRESH_INTERVAL,
@@ -53,9 +57,11 @@ from .const import (
     DEFAULT_FORCE_REFRESH_INTERVAL,
     DEFAULT_NO_FORCE_REFRESH_HOUR_FINISH,
     DEFAULT_NO_FORCE_REFRESH_HOUR_START,
+    DEFAULT_PIN,
     DEFAULT_SCAN_INTERVAL,
     DEFAULT_USE_EMAIL_WITH_GEOCODE_API,
     DOMAIN,
+    REGIONS,
     OffPeakChargingMode,
 )
 
@@ -64,6 +70,24 @@ _LOGGER = logging.getLogger(__name__)
 # Render-invalidation signal for the SVM image entities: sent by
 # set_svm_dewarp, consumed in image.py.
 SIGNAL_SVM_RENDER = DOMAIN + "_{}_svm_render"
+_ACTION_SETTLE_SECONDS = 5
+
+
+def _restore_token(data: object, username: str) -> Token | None:
+    """Restore a saved session only when its account and expiry are usable."""
+    if (
+        not isinstance(data, dict)
+        or data.get("username") != username
+        or not isinstance(data.get("password"), str)
+        or not isinstance(data.get("access_token"), str)
+        or not data["access_token"]
+        or not isinstance(data.get("valid_until"), str)
+    ):
+        return None
+    try:
+        return Token.from_dict(data)
+    except ValueError:
+        return None
 
 
 class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
@@ -83,12 +107,28 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
             str, tuple[tuple[dt.datetime | None, bool], dict[str, bytes]]
         ] = {}
 
+        data = config_entry.data
+        region = data.get(CONF_REGION)
+        brand = data.get(CONF_BRAND)
+        username = data.get(CONF_USERNAME)
+        password = data.get(CONF_PASSWORD)
+        pin = data.get(CONF_PIN, DEFAULT_PIN)
+        if type(region) is not int or region not in REGIONS:
+            raise ConfigEntryError("This integration does not support the saved region")
+        if type(brand) is not int or brand not in BRANDS:
+            raise ConfigEntryError("This integration does not support the saved brand")
+        if (
+            not isinstance(username, str)
+            or not isinstance(password, str)
+            or not isinstance(pin, str)
+        ):
+            raise ConfigEntryAuthFailed("Account credentials are incomplete")
         self.vehicle_manager = VehicleManager(
-            region=config_entry.data.get(CONF_REGION),
-            brand=config_entry.data.get(CONF_BRAND),
-            username=config_entry.data.get(CONF_USERNAME),
-            password=config_entry.data.get(CONF_PASSWORD),
-            pin=config_entry.data.get(CONF_PIN),
+            region=region,
+            brand=brand,
+            username=username,
+            password=password,
+            pin=pin,
             geocode_api_enable=config_entry.options.get(
                 CONF_ENABLE_GEOLOCATION_ENTITY, DEFAULT_ENABLE_GEOLOCATION_ENTITY
             ),
@@ -96,9 +136,7 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
                 CONF_USE_EMAIL_WITH_GEOCODE_API, DEFAULT_USE_EMAIL_WITH_GEOCODE_API
             ),
             language=hass.config.language,
-            token=Token.from_dict(config_entry.data.get(CONF_TOKEN, None))
-            if config_entry.data.get(CONF_TOKEN, None)
-            else None,
+            token=_restore_token(data.get(CONF_TOKEN), username),
         )
         self.scan_interval: int = (
             config_entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL) * 60
@@ -242,13 +280,13 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         """Return whether the given vehicle supports SVM.
 
         Capability is a per-region class attribute stamped on the Vehicle by
-        the API library (like supports_window_control), so this is a plain
+        the API library (like window_control), so this is a plain
         attribute read — no API call, no executor job needed.
         """
         vehicle = self.vehicle_manager.vehicles.get(vehicle_id)
         if vehicle is None:
             return False
-        return bool(vehicle.supports_svm)
+        return bool(vehicle.supports.svm)
 
     def svm_dewarp_enabled(self, vehicle_id: str) -> bool:
         """Return the per-vehicle SVM fisheye dewarp preference."""
@@ -314,60 +352,44 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         )
         await self._async_save_token()
 
-    async def async_await_action_and_refresh(
-        self, vehicle_id: str, action_id: str
+    async def _async_confirm_action(
+        self, vehicle_id: str, action_id: str | None
     ) -> None:
+        if not action_id:
+            raise HomeAssistantError(
+                "The vehicle command returned no confirmation receipt"
+            )
         try:
-            await asyncio.sleep(5)
-            await self.hass.async_add_executor_job(
+            await asyncio.sleep(_ACTION_SETTLE_SECONDS)
+            status = await self.hass.async_add_executor_job(
                 self.vehicle_manager.check_action_status,
                 vehicle_id,
                 action_id,
                 True,
                 60,
             )
+        except Exception:
+            raise HomeAssistantError(
+                "The vehicle command was sent but confirmation could not be checked"
+            ) from None
+        if status is ORDER_STATUS.FAILED:
+            raise HomeAssistantError("The vehicle rejected the command")
+        if status is not ORDER_STATUS.SUCCESS:
+            raise HomeAssistantError("The vehicle command was sent but not confirmed")
+
+    async def async_await_action_and_refresh(
+        self, vehicle_id: str, action_id: str | None
+    ) -> None:
+        try:
+            await self._async_confirm_action(vehicle_id, action_id)
         finally:
             await self.async_refresh()
-
-    async def async_await_action_and_force_refresh(
-        self, vehicle_id: str, action_id: str
-    ) -> None:
-        """Wait for action then force refresh to get fresh vehicle data.
-
-        Used after setting charge limits because the soft refresh (cmm/gvi)
-        does not return targetSOC for some vehicles. A force refresh (rems/rvs)
-        ensures the fresh charge limits are read back immediately.
-
-        Uses async_set_updated_data instead of async_refresh to avoid a
-        redundant cmm/gvi API call — the force refresh already updates the
-        vehicle objects in-place (rems/rvs + cmm/gvi), so we just need to
-        notify HA entities to re-read their state.
-        """
-        try:
-            await asyncio.sleep(5)
-            await self.hass.async_add_executor_job(
-                self.vehicle_manager.check_action_status,
-                vehicle_id,
-                action_id,
-                True,
-                60,
-            )
-        finally:
-            try:
-                await self.hass.async_add_executor_job(
-                    self.vehicle_manager.force_refresh_vehicle_state, vehicle_id
-                )
-            except Exception:
-                _LOGGER.exception("Force refresh after call failed")
-            self.async_set_updated_data(self.data)
 
     async def _async_send_action(
         self,
         vehicle_id: str,
-        action_fn: Callable[[], Any],
+        action_fn: Callable[[], str | None],
         error_label: str,
-        *,
-        force_refresh: bool = False,
     ) -> None:
         """Send a vehicle action, wait for completion, and refresh data.
 
@@ -395,18 +417,7 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
                 ) from err
             except Exception as err:
                 raise HomeAssistantError(f"Failed to {error_label}: {err}") from err
-            try:
-                if force_refresh:
-                    await self.async_await_action_and_force_refresh(
-                        vehicle_id, action_id
-                    )
-                else:
-                    await self.async_await_action_and_refresh(vehicle_id, action_id)
-            except Exception:
-                _LOGGER.exception(
-                    "Action '%s' was sent but confirmation polling failed",
-                    error_label,
-                )
+            await self.async_await_action_and_refresh(vehicle_id, action_id)
 
     async def async_lock_vehicle(self, vehicle_id: str) -> None:
         await self._async_send_action(
@@ -495,49 +506,22 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
             "schedule charging and climate",
         )
 
-    def _build_schedule_options_from_vehicle(
-        self, vehicle: Vehicle
-    ) -> ScheduleChargingClimateRequestOptions:
-        """Build schedule options from current vehicle state for partial updates."""
-        return ScheduleChargingClimateRequestOptions(
-            first_departure=ScheduleChargingClimateRequestOptions.DepartureOptions(
-                enabled=vehicle.ev_first_departure_enabled or False,
-                days=vehicle.ev_first_departure_days or [0],
-                time=vehicle.ev_first_departure_time or dt.time(),
-            ),
-            second_departure=ScheduleChargingClimateRequestOptions.DepartureOptions(
-                enabled=vehicle.ev_second_departure_enabled or False,
-                days=vehicle.ev_second_departure_days or [0],
-                time=vehicle.ev_second_departure_time or dt.time(),
-            ),
-            charging_enabled=vehicle.ev_schedule_charge_enabled or False,
-            off_peak_start_time=vehicle.ev_off_peak_start_time or dt.time(),
-            off_peak_end_time=vehicle.ev_off_peak_end_time or dt.time(),
-            off_peak_charge_only_enabled=vehicle.ev_off_peak_charge_only_enabled
-            or False,
-            climate_enabled=vehicle.ev_first_departure_climate_enabled or False,
-            temperature=vehicle.ev_first_departure_climate_temperature or 21.0,
-            temperature_unit=vehicle._ev_first_departure_climate_temperature_unit or 0,
-            defrost=vehicle.ev_first_departure_climate_defrost or False,
-        )
-
     async def async_set_schedule_charge_enabled(
         self, vehicle_id: str, enabled: bool
     ) -> None:
         """Toggle scheduled charging on/off."""
-        vehicle = self.vehicle_manager.vehicles[vehicle_id]
-        options = self._build_schedule_options_from_vehicle(vehicle)
-        options.charging_enabled = enabled
-        await self.async_schedule_charging_and_climate(vehicle_id, options)
+        await self.async_schedule_charging_and_climate(
+            vehicle_id, ScheduleChargingClimateRequestOptions(charging_enabled=enabled)
+        )
 
     async def async_set_off_peak_charge_only_enabled(
         self, vehicle_id: str, enabled: bool
     ) -> None:
         """Toggle off-peak charge only on/off."""
-        vehicle = self.vehicle_manager.vehicles[vehicle_id]
-        options = self._build_schedule_options_from_vehicle(vehicle)
-        options.off_peak_charge_only_enabled = enabled
-        await self.async_schedule_charging_and_climate(vehicle_id, options)
+        await self.async_schedule_charging_and_climate(
+            vehicle_id,
+            ScheduleChargingClimateRequestOptions(off_peak_charge_only_enabled=enabled),
+        )
 
     async def async_set_off_peak_charging(
         self,
@@ -547,31 +531,33 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         start: dt.time | None = None,
         end: dt.time | None = None,
     ) -> None:
-        """Set the off-peak charging schedule mode and/or window.
-
-        ``mode`` maps to the (charging_enabled, off_peak_charge_only_enabled)
-        pair the API expects: ``OFF`` disables scheduled charging, ``TIME``
-        charges only during the off-peak window (time priority), ``TARGET``
-        prefers off-peak tariffs but continues past the window to reach the
-        target SoC (target priority). ``mode=None`` preserves the current mode
-        and only adjusts the window — used by the time entities. Other
-        schedule fields (departures) are preserved.
-        """
-        vehicle = self.vehicle_manager.vehicles[vehicle_id]
-        options = self._build_schedule_options_from_vehicle(vehicle)
+        """Change only the requested off-peak mode or window."""
+        options = ScheduleChargingClimateRequestOptions(
+            off_peak_start_time=start, off_peak_end_time=end
+        )
         if mode is not None:
-            if mode is OffPeakChargingMode.OFF:
-                options.charging_enabled = False
-            elif mode is OffPeakChargingMode.TIME:
-                options.charging_enabled = True
-                options.off_peak_charge_only_enabled = True
-            elif mode is OffPeakChargingMode.TARGET:
-                options.charging_enabled = True
-                options.off_peak_charge_only_enabled = False
-        if start is not None:
-            options.off_peak_start_time = start
-        if end is not None:
-            options.off_peak_end_time = end
+            options.charging_enabled = mode is not OffPeakChargingMode.OFF
+            if options.charging_enabled:
+                options.off_peak_charge_only_enabled = mode is OffPeakChargingMode.TIME
+        await self.async_schedule_charging_and_climate(vehicle_id, options)
+
+    async def _async_update_departure(
+        self,
+        vehicle_id: str,
+        departure_num: int,
+        departure: ScheduleChargingClimateRequestOptions.DepartureOptions,
+        *,
+        charging_enabled: bool | None = None,
+    ) -> None:
+        options = ScheduleChargingClimateRequestOptions(
+            charging_enabled=charging_enabled
+        )
+        if departure_num == 1:
+            options.first_departure = departure
+        elif departure_num == 2:
+            options.second_departure = departure
+        else:
+            raise ValueError("Departure must be 1 or 2")
         await self.async_schedule_charging_and_climate(vehicle_id, options)
 
     async def async_set_departure_enabled(
@@ -579,36 +565,38 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
     ) -> None:
         """Toggle a departure schedule on/off."""
         vehicle = self.vehicle_manager.vehicles[vehicle_id]
-        options = self._build_schedule_options_from_vehicle(vehicle)
-        if departure_num == 1:
-            options.first_departure.enabled = enabled
-        else:
-            options.second_departure.enabled = enabled
-        # reservFlag (charging_enabled) must be 1 for departure slots to take
-        # effect. If the vehicle doesn't expose ev_schedule_charge_enabled
-        # (None), the builder defaults it to False, causing the API to accept
-        # the request but ignore per-slot reservChargeSet.
-        if enabled and not options.charging_enabled:
-            options.charging_enabled = True
-        await self.async_schedule_charging_and_climate(vehicle_id, options)
+        # A departure can only be enabled when the charging schedule is active.
+        enable_charging = (
+            True if enabled and not vehicle.ev_schedule_charge_enabled else None
+        )
+        await self._async_update_departure(
+            vehicle_id,
+            departure_num,
+            ScheduleChargingClimateRequestOptions.DepartureOptions(enabled=enabled),
+            charging_enabled=enable_charging,
+        )
 
     async def async_set_departure_climate_enabled(
         self, vehicle_id: str, departure_num: int, enabled: bool
     ) -> None:
-        """Toggle departure climate on/off."""
-        vehicle = self.vehicle_manager.vehicles[vehicle_id]
-        options = self._build_schedule_options_from_vehicle(vehicle)
-        options.climate_enabled = enabled
-        await self.async_schedule_charging_and_climate(vehicle_id, options)
+        """Toggle climate for one departure."""
+        await self._async_update_departure(
+            vehicle_id,
+            departure_num,
+            ScheduleChargingClimateRequestOptions.DepartureOptions(
+                climate_enabled=enabled
+            ),
+        )
 
     async def async_set_departure_defrost(
         self, vehicle_id: str, departure_num: int, enabled: bool
     ) -> None:
-        """Toggle departure defrost on/off."""
-        vehicle = self.vehicle_manager.vehicles[vehicle_id]
-        options = self._build_schedule_options_from_vehicle(vehicle)
-        options.defrost = enabled
-        await self.async_schedule_charging_and_climate(vehicle_id, options)
+        """Toggle defrost for one departure."""
+        await self._async_update_departure(
+            vehicle_id,
+            departure_num,
+            ScheduleChargingClimateRequestOptions.DepartureOptions(defrost=enabled),
+        )
 
     async def async_start_hazard_lights(self, vehicle_id: str) -> None:
         await self._async_send_action(
@@ -708,8 +696,10 @@ class HyundaiKiaConnectDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any
         """Persist the latest token into the config entry."""
         config_entry = self.config_entry
         assert config_entry is not None
-        new_token = self.vehicle_manager.token.to_dict()
-        # Only update if token actually changed
-        if new_token and new_token != config_entry.data.get(CONF_TOKEN):
+        token = self.vehicle_manager.token
+        if token is None:
+            return
+        new_token = token.to_dict()
+        if new_token != config_entry.data.get(CONF_TOKEN):
             updated_data = {**config_entry.data, CONF_TOKEN: new_token}
             self.hass.config_entries.async_update_entry(config_entry, data=updated_data)

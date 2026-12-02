@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 from homeassistant.components.cover import (
     ATTR_POSITION,
@@ -28,7 +28,7 @@ _LOGGER = logging.getLogger(__name__)
 
 @dataclass(frozen=True, kw_only=True)
 class HyundaiKiaCoverDescription(CoverEntityDescription):
-    window_position: str
+    window_position: Literal["front_left", "front_right", "back_left", "back_right"]
 
 
 COVER_DESCRIPTIONS: Final[tuple[HyundaiKiaCoverDescription, ...]] = (
@@ -68,7 +68,7 @@ async def async_setup_entry(
     entities = []
     for vehicle_id in coordinator.vehicle_manager.vehicles:
         vehicle: Vehicle = coordinator.vehicle_manager.vehicles[vehicle_id]
-        if not vehicle.supports_window_control:
+        if not vehicle.supports.window_control:
             continue
         for description in COVER_DESCRIPTIONS:
             if getattr(vehicle, description.key, None) is not None:
@@ -86,7 +86,6 @@ class HyundaiKiaConnectCover(CoverEntity, HyundaiKiaConnectEntity):
     _attr_supported_features = (
         CoverEntityFeature.OPEN
         | CoverEntityFeature.CLOSE
-        | CoverEntityFeature.STOP
         | CoverEntityFeature.SET_POSITION
     )
     _attr_entity_category = EntityCategory.CONFIG
@@ -117,23 +116,21 @@ class HyundaiKiaConnectCover(CoverEntity, HyundaiKiaConnectEntity):
             return 100
         return 0
 
-    async def async_open_cover(self, **kwargs: Any) -> None:
+    async def _async_set_window(self, state: WINDOW_STATE) -> None:
+        position = self.entity_description.window_position
         options = WindowRequestOptions(
-            **{self.entity_description.window_position: WINDOW_STATE.OPEN}
+            front_left=state if position == "front_left" else None,
+            front_right=state if position == "front_right" else None,
+            back_left=state if position == "back_left" else None,
+            back_right=state if position == "back_right" else None,
         )
         await self.coordinator.async_set_windows(self.vehicle.id, options)
+
+    async def async_open_cover(self, **kwargs: Any) -> None:
+        await self._async_set_window(WINDOW_STATE.OPEN)
 
     async def async_close_cover(self, **kwargs: Any) -> None:
-        options = WindowRequestOptions(
-            **{self.entity_description.window_position: WINDOW_STATE.CLOSED}
-        )
-        await self.coordinator.async_set_windows(self.vehicle.id, options)
-
-    async def async_stop_cover(self, **kwargs: Any) -> None:
-        options = WindowRequestOptions(
-            **{self.entity_description.window_position: WINDOW_STATE.CLOSED}
-        )
-        await self.coordinator.async_set_windows(self.vehicle.id, options)
+        await self._async_set_window(WINDOW_STATE.CLOSED)
 
     async def async_set_cover_position(self, **kwargs: Any) -> None:
         position = kwargs[ATTR_POSITION]
@@ -143,7 +140,4 @@ class HyundaiKiaConnectCover(CoverEntity, HyundaiKiaConnectEntity):
             state = WINDOW_STATE.VENTILATION
         else:
             state = WINDOW_STATE.OPEN
-        options = WindowRequestOptions(
-            **{self.entity_description.window_position: state}
-        )
-        await self.coordinator.async_set_windows(self.vehicle.id, options)
+        await self._async_set_window(state)

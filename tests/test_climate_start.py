@@ -18,6 +18,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from homeassistant.components.climate.const import ClimateEntityFeature, HVACMode
+from homeassistant.const import UnitOfTemperature
+from homeassistant.util.unit_system import METRIC_SYSTEM
 from hyundai_kia_connect_api import Vehicle
 
 from custom_components.kia_uvo import climate
@@ -114,3 +116,22 @@ async def test_turn_on_and_off_route_to_the_car() -> None:
 
     await entity.async_turn_off()
     entity.coordinator.async_stop_climate.assert_awaited_once_with("v1")
+
+
+def test_climate_description_uses_no_generic_measurement_unit() -> None:
+    entity = _entity(air_control_is_on=False)
+
+    assert getattr(entity.entity_description, "unit_of_measurement", None) is None
+
+
+def test_ha_climate_state_converts_vehicle_units_without_inventing_cabin_temperature() -> (
+    None
+):
+    entity = _entity(air_control_is_on=False)
+    entity.vehicle.air_temperature = (68, "°F")
+    entity.hass.config.units = METRIC_SYSTEM
+
+    assert entity.native_temperature_unit == UnitOfTemperature.FAHRENHEIT
+    assert entity.native_target_temperature == 68
+    assert entity.state_attributes["temperature"] == 20
+    assert entity.state_attributes["current_temperature"] is None

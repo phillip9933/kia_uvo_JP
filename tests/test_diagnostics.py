@@ -78,7 +78,7 @@ def _stub_integration(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 async def test_payload_shape() -> None:
-    token = Token()
+    token = Token(username="synthetic", password="synthetic")
     token.valid_until = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
     token.device_id = "dev123"
     coordinator = _make_coordinator(token=token)
@@ -98,7 +98,7 @@ async def test_payload_shape() -> None:
 
 @pytest.mark.asyncio
 async def test_vehicle_gps_redacted() -> None:
-    vehicle = Vehicle()
+    vehicle = Vehicle(id="synthetic")
     vehicle.id = "car1"
     vehicle._location_latitude = 50.06
     vehicle._location_longitude = 19.92
@@ -118,7 +118,7 @@ async def test_vehicle_gps_redacted() -> None:
 
 @pytest.mark.asyncio
 async def test_token_meta_has_no_secrets() -> None:
-    token = Token()
+    token = Token(username="synthetic", password="synthetic")
     token.access_token = "secret_access"
     token.refresh_token = "secret_refresh"
     token.pin = "1234"
@@ -208,7 +208,7 @@ async def test_broken_vehicle_does_not_kill_dump() -> None:
     class NotADataclass:
         pass
 
-    good = Vehicle()
+    good = Vehicle(id="synthetic-good")
     good.id = "good"
     coordinator = _make_coordinator()
     coordinator.vehicle_manager.vehicles = {"good": good, "bad": NotADataclass()}
